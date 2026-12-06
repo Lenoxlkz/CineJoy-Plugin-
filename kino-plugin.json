@@ -2,7 +2,7 @@
   "id": "cinejoy",
   "name": "CineJoy",
   "version": "1.0.11",
-  "apiVersion": 20,
+  "apiVersion": 22,
   "entry": "plugin.js",
   "description": "Películas y series en alta calidad de Cinejoy, con portada y estrenos",
   "author": "cinejoy",
