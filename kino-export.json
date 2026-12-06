@@ -3,12 +3,12 @@
   "exportedAt": "2026-11-22T00:31:10.108Z",
   "pluginId": "cinejoy",
   "name": "CineJoy",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "originalAddress": "Lenoxlkz/kino-plugin-cinejoy",
   "kinoVersion": "0.9.83",
   "files": {
     "icon.png": "303500963db56f212f03222e9e988eb51e1cdce91928a41479a1778acdf76cbf",
-    "kino-plugin.json": "be774bde6afd47860fbba6ef2f9076d00309310710436f74b0fa46b1dbdfd76c",
-    "plugin.js": "74c12eb924d7ca662f3060fa0715a43ff88336f37d8f9873a3683cf98c5fdfc9"
+    "kino-plugin.json": "414deb426495bf5852827a970f09094e322ba10f6fcd5ce247739661ed5af70d",
+    "plugin.js": "1c98f30dff92c986d2a864ab898cafe717d4ece49dcb771f68b66fe834647f71"
   }
 }
