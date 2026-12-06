@@ -444,69 +444,102 @@ async function resolve(arg, options = {}) {
       let server404Count = 0;
       let serverErrorCount = 0;
 
-      const queryBatch = async (batchNames, gateTimeoutMs = 8000) => {
-        const results = await Promise.allSettled(
-          batchNames.map(async (srvName) => {
-            const ans = await queryWingGate(fetchFn, serverPubKey, `/${srvName}/${wingPathSuffix}`, wingPayload, gateTimeoutMs);
-            return { srvName, ans };
-          })
-        );
-
-        for (const r of results) {
-          if (r.status !== "fulfilled") {
-            serverErrorCount++;
-            continue;
-          }
-          const { srvName, ans } = r.value;
-          if (!ans?.ok) {
-            serverErrorCount++;
-            continue;
-          }
-          const apiStatus = Number(ans.json?.status ?? ans.json?.data?.status ?? 0);
-          const list = ans.json?.data?.stream;
-          if (apiStatus === 404 || ans.json?.data?.error === "Not Found") {
-            server404Count++;
-            continue;
-          }
-          if (Array.isArray(list) && list.length > 0) {
-            for (const entry of list) {
-              const streamUrl = entry?.playlist || entry?.url;
-              const parsed = parseDirectStream({
-                url: streamUrl,
-                type: entry?.type || "hls",
-                server: `CineJoy · ${srvName}`,
-                headers: {
-                  "Referer": CINEJOY_REFERER,
-                  "Origin": CINEJOY_ORIGIN
-                }
-              });
-              if (parsed && !seenUrls.has(parsed.url)) {
-                seenUrls.add(parsed.url);
-                streams.push(parsed);
+      const handleAnswer = (srvName, ans) => {
+        if (!ans?.ok) {
+          serverErrorCount++;
+          return;
+        }
+        const apiStatus = Number(ans.json?.status ?? ans.json?.data?.status ?? 0);
+        const list = ans.json?.data?.stream;
+        if (apiStatus === 404 || ans.json?.data?.error === "Not Found") {
+          server404Count++;
+          return;
+        }
+        if (Array.isArray(list) && list.length > 0) {
+          for (const entry of list) {
+            const streamUrl = entry?.playlist || entry?.url;
+            const parsed = parseDirectStream({
+              url: streamUrl,
+              type: entry?.type || "hls",
+              server: `CineJoy \xB7 ${srvName}`,
+              headers: {
+                "Referer": CINEJOY_REFERER,
+                "Origin": CINEJOY_ORIGIN
               }
-              if (Array.isArray(entry?.captions)) {
-                for (const cap of entry.captions) {
-                  if (cap && typeof cap.url === "string" && cap.url.startsWith("https://") && !seenSubs.has(cap.url)) {
-                    seenSubs.add(cap.url);
-                    const capLang = String(cap.id || cap.language || "und").slice(0, 16).toLowerCase();
-                    const capFmt = String(cap.type || "").toLowerCase() === "srt" ? "srt" : "vtt";
-                    collectedSubtitles.push({
-                      lang: capLang || "und",
-                      url: cap.url,
-                      format: capFmt
-                    });
-                  }
+            });
+            if (parsed && !seenUrls.has(parsed.url)) {
+              seenUrls.add(parsed.url);
+              parsed.srvName = srvName;
+              streams.push(parsed);
+            }
+            if (Array.isArray(entry?.captions)) {
+              for (const cap of entry.captions) {
+                if (cap && typeof cap.url === "string" && cap.url.startsWith("https://") && !seenSubs.has(cap.url)) {
+                  seenSubs.add(cap.url);
+                  const capLang = String(cap.id || cap.language || "und").slice(0, 16).toLowerCase();
+                  const capFmt = String(cap.type || "").toLowerCase() === "srt" ? "srt" : "vtt";
+                  collectedSubtitles.push({
+                    lang: capLang || "und",
+                    url: cap.url,
+                    format: capFmt
+                  });
                 }
               }
             }
-          } else if (apiStatus >= 500) {
-            serverErrorCount++;
           }
+        } else if (apiStatus >= 500) {
+          serverErrorCount++;
+        }
+      };
+
+      // Consulta los servidores en paralelo, pero no espera al m\xE1s lento: en cuanto uno da v\xEDdeo,
+      // espera solo GRACE_MS m\xE1s a los dem\xE1s y deja los que falten como alternativas perezosas.
+      const GRACE_MS = 1500;
+      const queryBatch = async (batchNames, gateTimeoutMs = 8000) => {
+        const pending = new Set(batchNames);
+        let wakeFirst;
+        const firstHit = new Promise((r) => { wakeFirst = r; });
+        const all = Promise.allSettled(
+          batchNames.map(async (srvName) => {
+            try {
+              const ans = await queryWingGate(fetchFn, serverPubKey, `/${srvName}/${wingPathSuffix}`, wingPayload, gateTimeoutMs);
+              const before = streams.length;
+              handleAnswer(srvName, ans);
+              if (streams.length > before) wakeFirst();
+            } catch (_) {
+              serverErrorCount++;
+            } finally {
+              pending.delete(srvName);
+            }
+          })
+        );
+        const canSleep = typeof kino !== "undefined" && typeof kino.sleep === "function";
+        if (!canSleep) {
+          await all;
+          return [];
+        }
+        await Promise.race([all, firstHit]);
+        if (pending.size > 0) {
+          await Promise.race([all, kino.sleep(GRACE_MS)]);
+        }
+        return [...pending];
+      };
+
+      const addLazy = (names) => {
+        for (const srvName of names) {
+          if (streams.some((st) => st.srvName === srvName)) continue;
+          if (lazyAlternatives.some((a) => a.label === `CineJoy \xB7 ${srvName}`)) continue;
+          lazyAlternatives.push({
+            ref: `cinejoy-srv:${srvName}:${ref}`,
+            label: `CineJoy \xB7 ${srvName}`
+          });
         }
       };
 
       if (targetServerName) {
-        await queryBatch([targetServerName], 14000);
+        // Un servidor elegido a mano: se espera su respuesta completa.
+        const ans = await queryWingGate(fetchFn, serverPubKey, `/${targetServerName}/${wingPathSuffix}`, wingPayload, 14000).catch(() => null);
+        handleAnswer(targetServerName, ans);
       } else {
         const wantSlowFirst = preferredServer.toLowerCase() === "polaris";
         const fastOrdered = wantSlowFirst
@@ -515,27 +548,25 @@ async function resolve(arg, options = {}) {
         const firstBatch = fastOrdered.slice(0, 5);
         const remainingServers = orderedServers.filter((name) => !firstBatch.includes(name));
 
+        let stillPending = [];
         if (firstBatch.length > 0) {
-          await queryBatch(firstBatch, wantSlowFirst ? 14000 : 6500);
+          stillPending = await queryBatch(firstBatch, wantSlowFirst ? 14000 : 6500);
         }
-        if (remainingServers.length > 0) {
-          if (streams.length === 0) {
-            await queryBatch(remainingServers, 14000);
-          } else {
-            for (const srvName of remainingServers) {
-              lazyAlternatives.push({
-                ref: `cinejoy-srv:${srvName}:${ref}`,
-                label: `CineJoy \xB7 ${srvName}`
-              });
-            }
-          }
+        if (streams.length === 0 && remainingServers.length > 0) {
+          stillPending = stillPending.concat(await queryBatch(remainingServers, 14000));
+          addLazy(stillPending);
+        } else {
+          addLazy([...stillPending, ...remainingServers]);
         }
       }
+
+      // El que respondi\xF3 primero no siempre es el mejor: se ordena por la prioridad de servidores.
+      streams.sort((a, b) => orderedServers.indexOf(a.srvName) - orderedServers.indexOf(b.srvName));
 
       if (!streams.length && server404Count > 0 && serverErrorCount === 0) {
         resolverHasNoSource = true;
       }
-      resolverLog(`CineJoy resolver: servers=${orderedServers.length}; direct=${streams.length}; not_found=${server404Count}; errors=${serverErrorCount}`);
+      resolverLog(`CineJoy resolver: servers=${orderedServers.length}; direct=${streams.length}; lazy=${lazyAlternatives.length}; not_found=${server404Count}; errors=${serverErrorCount}`);
     } catch (gateErr) {
       resolverLog(`CineJoy resolver: error=${gateErr?.message || "gate_failed"}; direct=0`);
     }
@@ -546,7 +577,8 @@ async function resolve(arg, options = {}) {
   // Integraci\xF3n con scrapers de Nuvio (Kino 0.9.71+, apiVersion 11+)
   const NUVIO_REPO = "NuvioPlugin/All-in-One-Nuvio";
   const MAX_NUVIO_SCRAPERS = 5;
-  if (!targetServerName && typeof kino !== "undefined" && typeof kino.nuvio === "object") {
+  // Nuvio solo como respaldo: si CineJoy ya dio v\xEDdeo, no se esperan hasta 15 s m\xE1s.
+  if (!targetServerName && !streams.length && typeof kino !== "undefined" && typeof kino.nuvio === "object") {
     try {
       const offered = await kino.nuvio.available({ repo: NUVIO_REPO });
       if (Array.isArray(offered) && offered.length > 0) {
